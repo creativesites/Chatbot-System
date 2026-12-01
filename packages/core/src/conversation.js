@@ -74,9 +74,16 @@ const getAllConversationsSummary = async (userId) => {
 
 const getConversationHistory = async (conversationId, userId) => {
     try {
-        // Check Redis cache first
+        // Check Redis cache first. The cache is keyed by conversation ID only, so
+        // it must also match the owner; entries without an owner (written before
+        // this check existed) fall through to Postgres, which filters by user.
         const cachedConversation = await redisClient.get(`conversation:${conversationId}`);
-        if (cachedConversation) return JSON.parse(cachedConversation).chatHistory;
+        if (cachedConversation) {
+            const cached = JSON.parse(cachedConversation);
+            if (cached && cached.userId !== undefined && String(cached.userId) === String(userId)) {
+                return cached.chatHistory;
+            }
+        }
 
         // If not in Redis, query PostgreSQL
         const query = `SELECT chat_history FROM conversations WHERE conversation_id = $1 AND user_id = $2;`;
@@ -85,7 +92,7 @@ const getConversationHistory = async (conversationId, userId) => {
 
         if (res.rows[0]) {
             // Cache the conversation history in Redis
-            await redisClient.set(`conversation:${conversationId}`, JSON.stringify({ chatHistory: res.rows[0].chat_history }));
+            await redisClient.set(`conversation:${conversationId}`, JSON.stringify({ userId, chatHistory: res.rows[0].chat_history }), { EX: 7 * 24 * 3600 });
             return res.rows[0].chat_history;
         }
 
@@ -114,12 +121,18 @@ const saveConversation = async (conversationId, userId, chatHistory, summary) =>
         DO UPDATE SET chat_history = EXCLUDED.chat_history,
                       summary = EXCLUDED.summary,
                       title = EXCLUDED.title
+        -- Never let one user overwrite another user's conversation.
+        WHERE conversations.user_id = EXCLUDED.user_id
         RETURNING *;
     `;
     const res = await pgClient.query(query, [
         conversationId, userId, JSON.stringify(chatHistory), effectiveSummary, title
     ]);
-    await redisClient.set(`conversation:${conversationId}`, JSON.stringify({ chatHistory: chatHistory }));
+    if (!res.rows || res.rows.length === 0) {
+        console.warn(`saveConversation: ${conversationId} belongs to another user; not saved.`);
+        return null;
+    }
+    await redisClient.set(`conversation:${conversationId}`, JSON.stringify({ userId, chatHistory }), { EX: 7 * 24 * 3600 });
     if (userId && effectiveSummary && !isPlaceholderSummary(effectiveSummary)) {
         try {
             await redisClient.set(`summary:${userId}`, effectiveSummary, { EX: 3600 });

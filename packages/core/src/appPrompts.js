@@ -56,10 +56,10 @@ const DEFAULT_APP_PROMPTS = [
   },
 ];
 
-let cache = { data: null, loadedAt: 0 };
+let cache = { data: null, loadedAt: 0, version: null };
 
 function clearAppPromptsCache() {
-  cache = { data: null, loadedAt: 0 };
+  cache = { data: null, loadedAt: 0, version: null };
 }
 
 function normalizePromptRow(row) {
@@ -92,11 +92,14 @@ function buildPayload(rows, source) {
 }
 
 async function getAppPrompts(client) {
-  if (cache.data && Date.now() - cache.loadedAt < CACHE_TTL_MS) {
+  const pg = client || require('./database').pgClient;
+  // A dashboard save bumps mya_config_version; reload on every instance when it moves.
+  const version = await require('./knowledgeBase').getConfigVersion(pg);
+  const versionMoved = version !== null && version !== cache.version;
+  if (cache.data && Date.now() - cache.loadedAt < CACHE_TTL_MS && !versionMoved) {
     return cache.data;
   }
 
-  const pg = client || require('./database').pgClient;
   try {
     const res = await pg.query(
       `SELECT prompt_key, title, prompt_text, screen, starter_chips, is_active, updated_at
@@ -111,7 +114,7 @@ async function getAppPrompts(client) {
       if (row && row.prompt_key) mergedMap.set(row.prompt_key, row);
     }
     const payload = buildPayload(Array.from(mergedMap.values()), dbRows.length > 0 ? 'database' : 'defaults');
-    cache = { data: payload, loadedAt: Date.now() };
+    cache = { data: payload, loadedAt: Date.now(), version };
     return payload;
   } catch (err) {
     if (err.code !== '42P01') {

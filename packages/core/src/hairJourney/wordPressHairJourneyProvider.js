@@ -22,10 +22,9 @@ class WordPressHairJourneyProvider extends HairJourneyProvider {
     this.baseUrl = (options.baseUrl || process.env.WORDPRESS_API_BASE || 'http://myavana-hair-journey.local')
       .replace(/\/$/, '');
     this.authHeader = options.authHeader || process.env.WORDPRESS_AUTH_HEADER || null;
-    this.serviceKey = options.serviceKey || process.env.WORDPRESS_SERVICE_KEY ||
-      (this.baseUrl.includes('.local') || this.baseUrl.includes('localhost') || process.env.NODE_ENV !== 'production'
-        ? 'myavana_secret_service_key_2026'
-        : null);
+    // No built-in fallback: a key committed to source is effectively public.
+    // Set WORDPRESS_SERVICE_KEY (and MYAVANA_SERVICE_KEY in wp-config.php) everywhere, local included.
+    this.serviceKey = options.serviceKey || process.env.WORDPRESS_SERVICE_KEY || null;
     this.timeoutMs = options.timeoutMs || 4000;
   }
 

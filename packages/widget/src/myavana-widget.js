@@ -3856,7 +3856,11 @@
         var safe = String(text)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;');
+            .replace(/>/g, '&gt;')
+            // Quotes too: a link URL containing " used to break out of href="..."
+            // and add event handlers to the rendered reply.
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
 
         // Inline pass. Bold before italic so "**x**" isn't eaten by the
         // single-asterisk rule.

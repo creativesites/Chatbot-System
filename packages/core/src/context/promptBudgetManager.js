@@ -77,13 +77,14 @@ function buildBudgetedPromptContext({
         ? `Myavana Key FAQs:\n${JSON.stringify(cleanFaqs, null, 1)}`
         : '';
 
-    // 5. Training Data & Additional Instructions (capped at 2,000 tokens / 8,000 chars)
-    const cleanTraining = trainingData.slice(0, 5).map(t => ({
+    // 5. Training documents. The relevant passages are retrieved per message
+    // (knowledgeBase.searchKnowledge); here Mya only needs to know what exists.
+    const cleanTraining = trainingData.slice(0, 20).map(t => ({
         title: t.title || 'Guide',
-        text: truncate(t.extracted_text || '', 400),
+        overview: truncate(t.extracted_text || '', 300),
     }));
     const trainingStr = cleanTraining.length > 0
-        ? `Expert Hair Knowledge Base:\n${JSON.stringify(cleanTraining, null, 1)}`
+        ? `MYAVANA Training Library (the passages relevant to each message are supplied with that message):\n${JSON.stringify(cleanTraining, null, 1)}`
         : '';
 
     const instructionsStr = additionalInstructions.length > 0

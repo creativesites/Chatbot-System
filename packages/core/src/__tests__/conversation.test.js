@@ -89,12 +89,22 @@ describe('getAllConversationsSummary', () => {
 describe('getConversationHistory', () => {
     test('returns parsed history from Redis cache', async () => {
         const history = [{ role: 'user', content: 'hi' }];
-        mockRedisGet.mockResolvedValue(JSON.stringify({ chatHistory: history }));
+        mockRedisGet.mockResolvedValue(JSON.stringify({ userId: 'u1', chatHistory: history }));
 
         const result = await getConversationHistory('conv1', 'u1');
 
         expect(result).toEqual(history);
         expect(mockQuery).not.toHaveBeenCalled();
+    });
+
+    test("ignores a cached conversation that belongs to another user", async () => {
+        mockRedisGet.mockResolvedValue(JSON.stringify({ userId: 'someone-else', chatHistory: [{ role: 'user', content: 'private' }] }));
+        mockQuery.mockResolvedValue({ rows: [] });
+
+        const result = await getConversationHistory('conv1', 'u1');
+
+        expect(result).toEqual([]);
+        expect(mockQuery).toHaveBeenCalledWith(expect.stringContaining('user_id = $2'), ['conv1', 'u1']);
     });
 
     test('fetches from DB on Redis miss and caches result', async () => {
@@ -108,7 +118,8 @@ describe('getConversationHistory', () => {
         expect(result).toEqual(history);
         expect(mockRedisSet).toHaveBeenCalledWith(
             'conversation:conv1',
-            JSON.stringify({ chatHistory: history })
+            JSON.stringify({ userId: 'u1', chatHistory: history }),
+            { EX: 7 * 24 * 3600 }
         );
     });
 
@@ -138,14 +149,22 @@ describe('saveConversation', () => {
 
         const result = await saveConversation('c1', 'u1', history, 'summary');
 
-        expect(mockQuery).toHaveBeenCalledWith(
-            expect.stringContaining('INSERT INTO conversations'),
-            ['c1', 'u1', JSON.stringify(history), 'summary']
-        );
+        const [sql, params] = mockQuery.mock.calls[0];
+        expect(sql).toContain('INSERT INTO conversations');
+        expect(sql).toContain('WHERE conversations.user_id = EXCLUDED.user_id');
+        expect(params.slice(0, 3)).toEqual(['c1', 'u1', JSON.stringify(history)]);
         expect(mockRedisSet).toHaveBeenCalledWith(
             'conversation:c1',
-            JSON.stringify({ chatHistory: history })
+            JSON.stringify({ userId: 'u1', chatHistory: history }),
+            { EX: 7 * 24 * 3600 }
         );
         expect(result).toEqual({ conversation_id: 'c1' });
+    });
+
+    test("does not overwrite or cache another user's conversation", async () => {
+        mockQuery.mockResolvedValue({ rows: [] }); // owner check rejected the update
+        const result = await saveConversation('c1', 'intruder', [{ role: 'user', content: 'x' }], null);
+        expect(result).toBeNull();
+        expect(mockRedisSet).not.toHaveBeenCalledWith('conversation:c1', expect.anything(), expect.anything());
     });
 });

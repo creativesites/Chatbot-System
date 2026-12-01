@@ -125,7 +125,7 @@ const lookupFAQ = ai.defineTool(
     {
         name: 'lookupFAQ',
         description:
-            'Look up Myavana FAQ entries by keyword. ' +
+            'Look up official MYAVANA FAQ answers and training-guide passages by keyword. ' +
             'Call this when the user asks a factual question about Myavana (pricing, policies, how something works, ' +
             'shipping, cancellations, what is included in a service) where you want to ground your answer in ' +
             'official content rather than inference.',
@@ -148,16 +148,18 @@ const lookupFAQ = ai.defineTool(
         }),
     },
     async ({ query, limit = 3 }) => {
-        const pattern = `%${query}%`;
+        // Word-level search over FAQs and the team's training documents. The old
+        // whole-phrase ILIKE missed "cancel subscription" against "How do I cancel
+        // my subscription?" and never looked at training documents at all.
+        const { searchKnowledge } = require('./knowledgeBase');
         try {
-            const result = await pgClient.query(
-                `SELECT * FROM faqs
-                 WHERE question ILIKE $1 OR answer ILIKE $1
-                 LIMIT $2`,
-                [pattern, limit]
-            );
-            return result.rows.length > 0
-                ? { faqs: result.rows }
+            const { faqs, passages } = await searchKnowledge(query, { faqLimit: limit, passageLimit: 2 });
+            const results = [
+                ...faqs.map((f) => ({ question: f.question, answer: f.answer })),
+                ...passages.map((p) => ({ question: `From the MYAVANA guide "${p.title}"`, answer: p.text })),
+            ];
+            return results.length > 0
+                ? { faqs: results }
                 : { faqs: [], message: `No FAQ found for "${query}". Answer based on your knowledge.` };
         } catch (err) {
             console.error('lookupFAQ tool error:', err.message);

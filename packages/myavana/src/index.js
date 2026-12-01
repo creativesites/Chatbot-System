@@ -9,6 +9,20 @@ const { globalTools, createUserTools } = require('myavana-bot-test-core/src/agen
 const { HairJourneyService } = require('myavana-bot-test-core/src/hairJourney/hairJourneyService');
 const { HairMediaService } = require('myavana-bot-test-core/src/hairMedia/hairMediaService');
 const { extractImageAttachments } = require('myavana-bot-test-core/src/imageAttachments');
+const { resolveIdentity, resolveDataOwner, getAuthStats } = require('myavana-bot-test-core/src/auth/memberIdentity');
+
+const UNAUTHORIZED_MEMBER = { error: true, code: 'AUTH_REQUIRED', message: 'Sign in again to see your Mya history.' };
+
+// The model sees at most the last 40 messages (the stored history is untouched;
+// the conversation summary carries older context). Unbounded history made long
+// chats slower and costlier on every turn until they hit the context limit.
+const MAX_MODEL_HISTORY = 40;
+function trimHistoryForModel(history) {
+    if (!Array.isArray(history) || history.length <= MAX_MODEL_HISTORY) return history;
+    const recent = history.slice(-MAX_MODEL_HISTORY);
+    const firstUser = recent.findIndex((m) => m && m.role === 'user');
+    return firstUser > 0 ? recent.slice(firstUser) : recent;
+}
 const {
     loadServiceCatalog, enrichProductBlock, productCardKey, collectShownProductKeys,
     shouldOfferStoreLink, buildStoreLinkBlock, repairStoreLinks, PRODUCT_BLOCK_TYPES, STORE_URL,
@@ -484,7 +498,9 @@ class MyavanaChatbotServer {
 
     setupMiddleware() {
         // Trust proxy for accurate IP addresses (important for Cloud Run)
-        this.app.set('trust proxy', true);
+        // One hop (Cloud Run's front end). `true` trusted the client's own
+        // X-Forwarded-For, so rotating that header bypassed the rate limit.
+        this.app.set('trust proxy', 1);
 
         // Body parsing
         this.app.use(express.json({ limit: '10mb' }));
@@ -518,7 +534,7 @@ class MyavanaChatbotServer {
         // CORS headers
         this.app.use((req, res, next) => {
             res.header('Access-Control-Allow-Origin', '*');
-            res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+            res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization, X-Mya-Token, X-User-Id, X-Platform');
             res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
             
             if (req.method === 'OPTIONS') {
@@ -636,6 +652,7 @@ class MyavanaChatbotServer {
                 clearStaticCatalogCache();
                 resetServiceCatalogCache();
                 clearAppPromptsCache();
+                require('myavana-bot-test-core/src/knowledgeBase').resetConfigVersionMemo();
                 verifiedPartnerHostsCache = null;
                 return res.json({
                     success: true,
@@ -649,6 +666,15 @@ class MyavanaChatbotServer {
         });
 
         // Live Ecosystem Directory status & instant Sync Now (invoked by Dashboard)
+        // Identity rollout progress: how much traffic still arrives without a valid
+        // token (per route and platform), to decide when MYA_AUTH_MODE=enforce is safe.
+        this.app.get('/admin/auth/stats', (req, res) => {
+            if (!isAuthorizedAdmin(req)) {
+                return res.status(401).json({ error: true, message: 'Unauthorized admin request' });
+            }
+            return res.json({ success: true, ...getAuthStats() });
+        });
+
         this.app.get('/admin/ecosystem/status', (req, res) => {
             if (!isAuthorizedAdmin(req)) {
                 return res.status(401).json({ error: true, message: 'Unauthorized admin request' });
@@ -684,10 +710,12 @@ class MyavanaChatbotServer {
 
         // Conversation History & Session Management
         this.app.get('/conversations', async (req, res) => {
-            const userId = req.query.userId || req.headers['x-user-id'];
-            if (!userId) {
+            const claimed = req.query.userId || req.headers['x-user-id'];
+            if (!claimed) {
                 return res.status(400).json({ error: true, message: 'userId is required' });
             }
+            const userId = resolveDataOwner(req, claimed, 'conversations');
+            if (!userId) return res.status(401).json(UNAUTHORIZED_MEMBER);
             try {
                 const list = await core.getUserConversationsList(String(userId));
                 return res.json({ success: true, conversations: list || [] });
@@ -698,11 +726,13 @@ class MyavanaChatbotServer {
         });
 
         this.app.get('/conversations/:id', async (req, res) => {
-            const userId = req.query.userId || req.headers['x-user-id'];
+            const claimed = req.query.userId || req.headers['x-user-id'];
             const conversationId = req.params.id;
-            if (!userId || !conversationId) {
+            if (!claimed || !conversationId) {
                 return res.status(400).json({ error: true, message: 'userId and conversationId are required' });
             }
+            const userId = resolveDataOwner(req, claimed, 'conversation');
+            if (!userId) return res.status(401).json(UNAUTHORIZED_MEMBER);
             try {
                 const history = await core.getConversationHistory(conversationId, String(userId));
                 const serviceCatalog = await loadServiceCatalog().catch(() => null);
@@ -761,10 +791,12 @@ class MyavanaChatbotServer {
         const hairJourneyService = new HairJourneyService();
 
         this.app.get('/journal/entries', async (req, res) => {
-            const userId = req.query.userId || req.headers['x-user-id'];
-            if (!userId) {
+            const claimed = req.query.userId || req.headers['x-user-id'];
+            if (!claimed) {
                 return res.status(400).json({ error: true, message: 'userId is required' });
             }
+            const userId = resolveDataOwner(req, claimed, 'journal:read');
+            if (!userId) return res.status(401).json(UNAUTHORIZED_MEMBER);
             try {
                 const perPage = req.query.perPage ? parseInt(req.query.perPage, 10) : undefined;
                 const { result, blocks } = await hairJourneyService.getJournalEntriesWithBlocks(
@@ -779,10 +811,12 @@ class MyavanaChatbotServer {
         });
 
         this.app.post('/journal/entries', async (req, res) => {
-            const userId = req.body.userId || req.headers['x-user-id'];
-            if (!userId) {
+            const claimed = req.body.userId || req.headers['x-user-id'];
+            if (!claimed) {
                 return res.status(400).json({ error: true, message: 'userId is required' });
             }
+            const userId = resolveDataOwner(req, claimed, 'journal:write');
+            if (!userId) return res.status(401).json(UNAUTHORIZED_MEMBER);
             try {
                 const { userId: _omit, ...entryData } = req.body;
                 const { result, blocks } = await hairJourneyService.createJournalEntryWithBlock(
@@ -911,7 +945,7 @@ class MyavanaChatbotServer {
                 ...chatConfig,
                 apiKey: process.env.ANTHROPIC_API_KEY,
                 system: aiPrompt,
-                history: chatHistory,
+                history: trimHistoryForModel(chatHistory),
             });
         } else {
             chat = cacheResult.cacheName
@@ -1051,7 +1085,7 @@ class MyavanaChatbotServer {
                     model: step.model,
                     ...(step.apiKey ? { apiKey: step.apiKey } : {}),
                     system: aiPrompt,
-                    history: chatHistory,
+                    history: trimHistoryForModel(chatHistory),
                     tools: chatTools,
                     config: { temperature: step.apiKey ? 0.9 : 1.0 },
                     ...(Array.isArray(images) && images.length ? { images } : {}),
@@ -1199,8 +1233,11 @@ class MyavanaChatbotServer {
         try {
             const start = performance.now();
             const { message, from, userId: bodyUserId, groupId, conversationId: bodyConvId, eventName, metadata, experienceContext } = req.body;
-            const userId = from || bodyUserId || (experienceContext && (experienceContext.wpUserId || experienceContext.userId)) || 'guest';
-            const conversationId = groupId || bodyConvId || (experienceContext && experienceContext.conversationId) || 'conv_default';
+            const claimedUserId = from || bodyUserId || (experienceContext && (experienceContext.wpUserId || experienceContext.userId)) || null;
+            const userId = resolveIdentity(req, claimedUserId, { route: 'chat' }).userId || 'guest';
+            // The token has done its job; keep it out of prompts and logs.
+            if (experienceContext && typeof experienceContext === 'object') delete experienceContext.chatToken;
+            const conversationId = groupId || bodyConvId || (experienceContext && experienceContext.conversationId) || `${userId}:default`;
             const safeMessage = message || '';
             
             console.log('📊 Request Details:', {
@@ -1264,16 +1301,11 @@ class MyavanaChatbotServer {
             }
 
             // Extract attachments for multimodal vision pipeline (TASK_MSDK_011 / HJ_024)
+            // Same allow-list as /chat/stream: only https or inline image data is
+            // fetched, so a client cannot make the server request internal URLs.
             const attachments = req.body.attachments || metadata?.KM_CHAT_CONTEXT?.attachments || [];
-            let imageObj = null;
-            if (Array.isArray(attachments) && attachments.length > 0) {
-                const firstAttachment = attachments[0];
-                const mimeType = firstAttachment.mimeType || firstAttachment.type || 'image/jpeg';
-                const fileUrl = firstAttachment.url || firstAttachment.uri || firstAttachment.payload?.url || '';
-                if (fileUrl) {
-                    imageObj = { url: fileUrl, mimeType };
-                }
-            }
+            const [firstImage] = extractImageAttachments(attachments);
+            const imageObj = firstImage ? { url: firstImage.url, mimeType: firstImage.mimeType } : null;
 
             // ===== SHARED CHAT-TURN SETUP (cache, prompt, context, tools) =====
             const { chat, primaryModel, useClaudePrimary, messageWithContext, cacheResult, aiPrompt, chatTools } = await this.prepareChatTurn({
@@ -1375,8 +1407,11 @@ class MyavanaChatbotServer {
 
         try {
             let { message, from, userId: bodyUserId, groupId, conversationId: bodyConvId, eventName, experienceContext } = req.body;
-            let userId = from || bodyUserId || (experienceContext && (experienceContext.wpUserId || experienceContext.userId)) || 'guest';
-            let conversationId = groupId || bodyConvId || (experienceContext && experienceContext.conversationId) || 'conv_default';
+            const claimedUserId = from || bodyUserId || (experienceContext && (experienceContext.wpUserId || experienceContext.userId)) || null;
+            let userId = resolveIdentity(req, claimedUserId, { route: 'chat/stream' }).userId || 'guest';
+            // The token has done its job; keep it out of prompts and logs.
+            if (experienceContext && typeof experienceContext === 'object') delete experienceContext.chatToken;
+            let conversationId = groupId || bodyConvId || (experienceContext && experienceContext.conversationId) || `${userId}:default`;
             const safeMessage = message || '';
 
             const acceptsNDJSON =
@@ -1754,7 +1789,7 @@ class MyavanaChatbotServer {
                         req.query?.format === 'ndjson' ||
                         req.body?.format === 'ndjson';
                     if (acceptsNDJSON) {
-                        res.write(encodeFrame(createErrorFrame(error.message || 'Chatbot temporarily unavailable', 'STREAM_ERROR')));
+                        res.write(encodeFrame(createErrorFrame('STREAM_ERROR', 'Mya is having trouble right now. Please try again in a moment.')));
                     }
                 } catch (_) {}
                 res.end();
@@ -1771,7 +1806,8 @@ class MyavanaChatbotServer {
      */
     async handleEventRequest(req, res) {
         try {
-            const { userId, conversationId, eventType, metadata } = req.body;
+            const { conversationId, eventType, metadata } = req.body;
+            const userId = req.body.userId ? resolveIdentity(req, req.body.userId, { route: 'events' }).userId : null;
             if (!userId || !eventType) {
                 return res.status(400).json({ error: true, message: 'userId and eventType are required' });
             }
@@ -1828,8 +1864,10 @@ class MyavanaChatbotServer {
      */
     async handleLiveVoiceCommitRequest(req, res) {
         try {
-            const { userId, conversationId } = req.body;
+            const { conversationId } = req.body;
+            const userId = req.body.userId ? resolveDataOwner(req, req.body.userId, 'chat/live/commit') : null;
             const turns = req.body.turns || req.body.transcript || [];
+            if (req.body.userId && !userId) return res.status(401).json(UNAUTHORIZED_MEMBER);
             if (!userId || !conversationId) {
                 return res.status(400).json({ error: true, message: 'userId and conversationId are required' });
             }

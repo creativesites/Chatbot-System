@@ -4,24 +4,32 @@ const {getHairIssuesForUser} = require("myavana-bot-test-core");
 const { getAllProducts, getAllFaqs, getAllYoutubeVideos, getAllTestimonials, getAdditionalInstructions, getTrainingData, getRecentCorrections, buildBudgetedPromptContext, HairMediaService } = require('myavana-bot-test-core');
 
 
+const { getConfigVersion } = require('myavana-bot-test-core/src/knowledgeBase');
+
+// The dashboard bumps mya_config_version on every save, and every instance
+// compares it here, so team edits reach all Cloud Run instances on the next
+// message. The TTL is only a backstop for when the version table is missing.
 const STATIC_CATALOG_TTL_MS = 10 * 60 * 1000; // 10 minutes
 let staticCatalogCache = {
     expiresAt: 0,
     data: null,
     inFlight: null,
+    version: null,
 };
 
 function clearStaticCatalogCache() {
-    staticCatalogCache = { expiresAt: 0, data: null, inFlight: null };
+    staticCatalogCache = { expiresAt: 0, data: null, inFlight: null, version: null };
 }
 
 async function getStaticCatalogData() {
     const useCache = process.env.NODE_ENV !== 'test';
     const now = Date.now();
-    if (useCache && staticCatalogCache.data && now < staticCatalogCache.expiresAt) {
+    const currentVersion = useCache ? await getConfigVersion() : null;
+    const versionMoved = currentVersion !== null && currentVersion !== staticCatalogCache.version;
+    if (useCache && staticCatalogCache.data && now < staticCatalogCache.expiresAt && !versionMoved) {
         return staticCatalogCache.data;
     }
-    if (useCache && staticCatalogCache.inFlight) {
+    if (useCache && staticCatalogCache.inFlight && !versionMoved) {
         return staticCatalogCache.inFlight;
     }
     const fetchPromise = Promise.all([
@@ -46,6 +54,7 @@ async function getStaticCatalogData() {
             staticCatalogCache.data = data;
             staticCatalogCache.expiresAt = Date.now() + STATIC_CATALOG_TTL_MS;
             staticCatalogCache.inFlight = null;
+            staticCatalogCache.version = currentVersion;
         }
         return data;
     }).catch((err) => {

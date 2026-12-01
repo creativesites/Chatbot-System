@@ -12,6 +12,7 @@ const { getRelevantTrends } = require('./trendManager');
 const { retrieveRelevantMemories } = require('./agentMemory');
 const { ExperienceContextService } = require('./experience/experienceContextService');
 const { HairJourneyService } = require('./hairJourney/hairJourneyService');
+const { searchKnowledge, formatKnowledgeBlock } = require('./knowledgeBase');
 
 const hairJourneyService = new HairJourneyService();
 
@@ -100,12 +101,22 @@ async function buildMessageContext(userId, chatHistory = [], currentMessage, exp
         return [];
     });
 
-    const [wpProfileRes, instructions, persona, trendCandidates, memories] = await Promise.all([
+    // Team-written FAQs and training-document passages relevant to this message,
+    // read live from Postgres so a dashboard save is usable on the next turn.
+    const knowledgePromise = queryText
+        ? withContextTimeout(searchKnowledge(queryText), 2000, null).catch((err) => {
+            console.error('buildMessageContext: knowledge search failed:', err.message);
+            return null;
+        })
+        : Promise.resolve(null);
+
+    const [wpProfileRes, instructions, persona, trendCandidates, memories, knowledge] = await Promise.all([
         wpProfilePromise,
         instructionsPromise,
         personaPromise,
         trendsPromise,
         memoriesPromise,
+        knowledgePromise,
     ]);
 
     // 0. Experience context (surface, page, entity, recent actions)
@@ -197,6 +208,12 @@ MANDATORY BEHAVIOR:
                 parts.push(`[EXECUTIVE MASTER DIRECTIVES FROM CANDACE & LEADERSHIP:\n${lines.map(l => `- ${l}`).join('\n')}\nStrictly adhere to these operational directives above all general defaults.]\n\n`);
             }
         }
+    }
+
+    // 0c. MYAVANA knowledge base (FAQs + training documents from the dashboard)
+    if (knowledge) {
+        const kb = formatKnowledgeBlock(knowledge);
+        if (kb) parts.push(kb);
     }
 
     // Shared state — built up across steps so later steps can use earlier results

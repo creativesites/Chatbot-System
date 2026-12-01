@@ -13,7 +13,9 @@ async function getAllProducts() {
 
 async function getAllFaqs() {
   try {
-    const result = await pgClient.query('SELECT * FROM faqs');
+    // Newest first, so FAQs the team just added are the ones the system prompt
+    // carries. The full set is reached per message through knowledgeBase.searchKnowledge.
+    const result = await pgClient.query('SELECT * FROM faqs ORDER BY faq_id DESC');
     return result.rows;
   } catch (error) {
     console.error("Error fetching all FAQs:", error);
@@ -43,7 +45,7 @@ async function getAllTestimonials() { // New function to get ALL Testimonials
 
 async function getAdditionalInstructions() { // New function to get ALL Bot Instructions
   try {
-    const result = await pgClient.query('SELECT * FROM bot_instructions');
+    const result = await pgClient.query('SELECT * FROM bot_instructions ORDER BY instruction_id ASC');
     return result.rows;
   } catch (error) {
     console.error("Error fetching bot instructions:", error);
@@ -81,12 +83,16 @@ async function addProductRecommendation(userId, conversationId, productId, reaso
 async function getTrainingData(limit = 50) {
   try {
     const result = await pgClient.query(
-      'SELECT title, source_type, extracted_text, created_at FROM training_data ORDER BY created_at DESC LIMIT $1',
+      `SELECT title, source_type, extracted_text, created_at
+         FROM training_data
+        WHERE is_active IS NOT FALSE
+        ORDER BY created_at DESC
+        LIMIT $1`,
       [limit]
     );
     return result.rows;
   } catch (error) {
-    if (error.code !== '42P01') {
+    if (error.code !== '42P01' && error.code !== '42703') {
       console.error("Error fetching training data:", error.message);
     }
     return [];
